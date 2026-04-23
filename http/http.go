@@ -112,15 +112,47 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		origin := *decision.Origin
 		scenario := *decision.Scenario
 
-		// Expose decision details as Caddy request variables so they can be
-		// referenced by the log directive as {http.vars.crowdsec.decision.*}
-		// to record per-request block reasons in access logs.
+		// CrowdSec decision attribution is exposed via two complementary mechanisms:
+		//
+		// 1) SetVar on the request context (below) — publishes decision fields as
+		//    {http.vars.crowdsec.decision.*} placeholders. Caddy handlers that run
+		//    later in the chain (e.g., log_append, header, respond) can read these.
+		//
+		//    IMPORTANT LIMITATION: the bouncer short-circuits on block — it returns
+		//    before calling next.ServeHTTP — which means handlers ordered after the
+		//    bouncer will NOT execute on blocked requests. In practice, this makes
+		//    the SetVars inaccessible to Caddy's access log pipeline by default,
+		//    because log_append directives (which populate access log fields from
+		//    placeholders) sit after the bouncer in the standard directive order.
+		//    The SetVars remain useful for route configurations that read them
+		//    before the bouncer runs, or for custom handlers that bypass the
+		//    default ordering, but they're not a reliable path to the access log.
+		//
+		// 2) Structured logger emit (below) — writes a "blocked request" event
+		//    through the bouncer's logger, carrying the same decision fields plus
+		//    the Caddy request UUID. This flows through the default logger pipeline
+		//    and is the reliable path for correlating enforcement events with
+		//    access log entries downstream (e.g., in Vector/Loki/Grafana by
+		//    joining on request_id).
+		//
+		// Both mechanisms are provided because they serve different use cases.
 		caddyhttp.SetVar(ctx, "crowdsec.decision.id", decision.ID)
 		caddyhttp.SetVar(ctx, "crowdsec.decision.origin", origin)
 		caddyhttp.SetVar(ctx, "crowdsec.decision.type", typ)
 		caddyhttp.SetVar(ctx, "crowdsec.decision.scenario", scenario)
 		caddyhttp.SetVar(ctx, "crowdsec.decision.duration", duration)
 		caddyhttp.SetVar(ctx, "crowdsec.decision.value", value)
+
+		h.logger.Info("blocked request",
+			zap.String("request_id", requestID(r)),
+			zap.String("client_ip", ip.String()),
+			zap.Int64("decision_id", decision.ID),
+			zap.String("decision_origin", origin),
+			zap.String("decision_type", typ),
+			zap.String("decision_scenario", scenario),
+			zap.String("decision_duration", duration),
+			zap.String("decision_value", value),
+		)
 
 		if err := httputils.WriteResponse(w, h.logger, typ, value, duration, 0); err != nil {
 			h.crowdsec.IncrementBlockedRequests(server, origin, typ, ip.Is6()) // TODO: properly set the action that was performed
@@ -150,6 +182,19 @@ func parseCaddyfileHandlerDirective(h httpcaddyfile.Helper) (caddyhttp.Middlewar
 	var handler Handler
 	err := handler.UnmarshalCaddyfile(h.Dispenser)
 	return &handler, err
+}
+
+// requestID returns the Caddy-assigned UUID for this request, used for
+// correlating bouncer log events with access log entries. Returns empty
+// string if the Caddy replacer isn't available on the context (shouldn't
+// happen in normal operation, but we don't want to panic if it's missing).
+func requestID(r *http.Request) string {
+	repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if !ok {
+		return ""
+	}
+	id, _ := repl.GetString("http.request.uuid")
+	return id
 }
 
 // Interface guards

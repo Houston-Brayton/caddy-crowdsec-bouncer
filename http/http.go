@@ -95,6 +95,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	ctx, ip = httputils.EnsureIP(ctx)
 	ctx = h.crowdsec.IncrementProcessedRequests(ctx, server, module, ip.Is6())
+	r = r.WithContext(ctx)
 
 	isAllowed, decision, err := h.crowdsec.IsAllowed(ip)
 	if err != nil {
@@ -105,11 +106,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	if !isAllowed {
 		// TODO: maybe some configuration to override the type of action with a ban, some default, something like that?
-		// TODO: can we provide the reason for the response to the Caddy logger, like the CrowdSec type, duration, etc.
 		typ := *decision.Type
 		value := *decision.Value
 		duration := *decision.Duration
 		origin := *decision.Origin
+		scenario := *decision.Scenario
+
+		// Expose decision details as Caddy request variables so they can be
+		// referenced by the log directive as {http.vars.crowdsec.decision.*}
+		// to record per-request block reasons in access logs.
+		caddyhttp.SetVar(ctx, "crowdsec.decision.id", decision.ID)
+		caddyhttp.SetVar(ctx, "crowdsec.decision.origin", origin)
+		caddyhttp.SetVar(ctx, "crowdsec.decision.type", typ)
+		caddyhttp.SetVar(ctx, "crowdsec.decision.scenario", scenario)
+		caddyhttp.SetVar(ctx, "crowdsec.decision.duration", duration)
+		caddyhttp.SetVar(ctx, "crowdsec.decision.value", value)
 
 		if err := httputils.WriteResponse(w, h.logger, typ, value, duration, 0); err != nil {
 			h.crowdsec.IncrementBlockedRequests(server, origin, typ, ip.Is6()) // TODO: properly set the action that was performed
@@ -122,7 +133,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 
 	// Continue down the handler stack
-	if err := next.ServeHTTP(w, r.WithContext(ctx)); err != nil {
+	if err := next.ServeHTTP(w, r); err != nil {
 		return err
 	}
 
